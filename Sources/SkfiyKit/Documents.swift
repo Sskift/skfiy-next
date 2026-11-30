@@ -79,18 +79,19 @@ extension ComputerUse {
         let path = try args.absolutePath("path")
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         let requestedWindow = args.string("window_id") == nil ? nil : session.windowID
-        var found = FilePanel.find(in: appElement, window: requestedWindow)
+        func currentPanel() -> FilePanel? { FilePanel.find(in: appElement, window: requestedWindow) }
+        var found = currentPanel()
         for _ in 0..<8 where found == nil {
             try await Task.sleep(nanoseconds: 150_000_000)
             try checkInputTarget(app)
-            found = FilePanel.find(in: appElement, window: requestedWindow)
+            found = currentPanel()
         }
         guard let panel = found else {
             let hint = isChromium(app) ? "For a webpage attachment, use browser_upload on the file input or its upload button." : "Open a panel first, or use open_file / save_document."
             throw ToolError("\(app.localizedName ?? "The app") is not showing an Open or Save panel. \(hint)")
         }
         let overwrite = args.bool("overwrite") ?? false
-        let summary = try await panel.choose(URL(fileURLWithPath: path), overwrite: overwrite, in: appElement)
+        let summary = try await panel.choose(URL(fileURLWithPath: path), overwrite: overwrite, currentPanel: currentPanel)
         return try await afterAction(app, summary)
     }
 
@@ -112,58 +113,88 @@ extension ComputerUse {
             throw ToolError("\(path) already exists; pass overwrite: true to replace it, or choose another path.")
         }
         let name = app.localizedName ?? query
+        let documentName = try args.values["document"].map { raw -> String in
+            guard let title = raw as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ToolError("document must be a non-empty document name.")
+            }
+            return title
+        }
         guard let bundleID = app.bundleIdentifier, mayAutomate(bundleID) else {
-            return try await saveThroughPanel(app, path: path, overwrite: overwrite,
+            return try await saveThroughPanel(app, document: documentName, path: path, overwrite: overwrite,
                 why: "skfiy may not send Apple Events to \(name) without a permission prompt (which would pop up over the user's work), so it cannot script the save.")
         }
         let escape = { (text: String) in text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") }
-        let document = args.string("document").map { "document \"\(escape($0))\"" } ?? "document 1"
+        let document = documentName.map { "document \"\(escape($0))\"" } ?? "document 1"
         var error: NSDictionary?
         _ = NSAppleScript(source: "tell application id \"\(bundleID)\" to save \(document) in POSIX file \"\(escape(path))\"")?
             .executeAndReturnError(&error)
         if let error {
             let reason = error[NSAppleScript.errorMessage] as? String ?? "unknown error"
-            guard args.string("document") == nil else {
+            // An app without a scripting implementation can still have a document-bound Save sheet.
+            guard documentName == nil || error[NSAppleScript.errorNumber] as? Int == Int(errAEEventNotHandled) else {
                 throw ToolError("\(name) could not save: \(reason). It may not be scriptable, or has no such document.")
             }
-            return try await saveThroughPanel(app, path: path, overwrite: overwrite, why: "\(name) could not save through scripting (\(reason)).")
+            return try await saveThroughPanel(app, document: documentName, path: path, overwrite: overwrite, why: "\(name) could not save through scripting (\(reason)).")
         }
         guard FileManager.default.fileExists(atPath: path) else {
             throw ToolError("\(app.localizedName ?? query) reported no error, but nothing was written to \(path).")
         }
-        return try await afterAction(app, "Saved \(args.string("document").map { quote($0, limit: 60) } ?? "the front document") of \(app.localizedName ?? query) to \(path).")
+        return try await afterAction(app, "Saved \(documentName.map { quote($0, limit: 60) } ?? "the front document") of \(app.localizedName ?? query) to \(path).")
     }
 
-    /// Saves the front document through the app's own Save panel, opened
-    /// from a menu item that always shows one: Save As…, Save… for an untitled
-    /// document (for a saved one it would overwrite its file), or ⇧⌘S in apps
-    /// without Save As… (in document apps that is Duplicate).
-    private func saveThroughPanel(_ app: NSRunningApplication, path: String, overwrite: Bool, why: String) async throws -> ToolResult {
+    /// A named save follows the same document window through the menu action,
+    /// panel navigation and overwrite confirmation.
+    private func saveThroughPanel(_ app: NSRunningApplication, document: String?, path: String, overwrite: Bool, why: String) async throws -> ToolResult {
         let pid = app.processIdentifier
         let appElement = AXUIElementCreateApplication(pid)
-        if FilePanel.find(in: appElement) == nil {
+        let documentWindow = try document.map { title in
+            let matches = appWindows(appElement).filter {
+                $0.string(kAXRoleAttribute) == kAXWindowRole && $0.string(kAXTitleAttribute) == title
+            }
+            guard matches.count == 1, let window = matches.first else {
+                throw ToolError("\(why) Expected one document window titled \(quote(title, limit: 80)); found \(matches.count).")
+            }
+            return window
+        }
+        func currentPanel() -> FilePanel? {
+            if let documentWindow { return FilePanel.attached(to: documentWindow) }
+            return FilePanel.find(in: appElement)
+        }
+        if currentPanel() == nil {
             let saveAs = menuItem(for: try parseKeyChord("cmd+alt+shift+s"), pid: pid)
             let untitled = appElement.element(kAXFocusedWindowAttribute).map { nonEmpty($0.string(kAXDocumentAttribute)) == nil } ?? false
             let candidates = [saveAs, untitled ? menuItem(for: try parseKeyChord("cmd+s"), pid: pid) : nil,
                               saveAs == nil ? menuItem(for: try parseKeyChord("cmd+shift+s"), pid: pid) : nil].compactMap { $0 }
-            guard let item = candidates.first(where: \.enabled) else {
+            // A plain Save shortcut may write directly before we can verify
+            // which document owns a panel. Named saves only open a dialog.
+            let item = candidates.first { item in
+                item.enabled && (documentWindow == nil || item.title.hasSuffix("…") || item.title.hasSuffix("..."))
+            }
+            if let document, let documentWindow {
+                guard item != nil, FilePanel.find(in: appElement) == nil,
+                      let focused = appElement.element(kAXFocusedWindowAttribute), CFEqual(focused, documentWindow) else {
+                    throw ToolError("\(why) Open the Save panel for \(quote(document, limit: 80)) and retry save_document with that name.")
+                }
+            }
+            guard let item else {
                 let shortcut = saveAs != nil ? "cmd+alt+shift+s" : (untitled ? "cmd+s" : "cmd+shift+s")
                 throw ToolError(candidates.isEmpty
                     ? "\(why) It has no Save menu item that opens a Save panel. Tell the user what is left to do."
                     : "\(why) Its \(quote(candidates[0].title, limit: 40)) menu item is disabled while it is in the background. Open the Save panel with run_in_front (key \"\(shortcut)\"), then call file_dialog with this path.")
             }
             try throwIfRefused(guardedAXPerformAction(item.element, kAXPressAction as CFString))
-            for _ in 0..<20 where FilePanel.find(in: appElement) == nil {
+            for _ in 0..<20 where currentPanel() == nil {
                 await Input.pause(0.15)
             }
-            guard FilePanel.find(in: appElement) != nil else {
-                throw ToolError("\(why) Pressed its \(quote(item.title, limit: 40)) menu item, but no Save panel appeared.")
+            guard currentPanel() != nil else {
+                let expected = document.map { "a Save panel attached to \(quote($0, limit: 80))" } ?? "a Save panel"
+                throw ToolError("\(why) Pressed its \(quote(item.title, limit: 40)) menu item and could not find \(expected).")
             }
         }
-        guard let panel = FilePanel.find(in: appElement), panel.isSave else {
+        guard let panel = currentPanel(), panel.isSave else {
             throw ToolError("\(app.localizedName ?? "The app") is showing an Open panel, not a Save panel; finish or cancel it first.")
         }
-        let summary = try await panel.choose(URL(fileURLWithPath: path), overwrite: overwrite, in: appElement)
+        let summary = try await panel.choose(URL(fileURLWithPath: path), overwrite: overwrite, currentPanel: currentPanel)
         return try await afterAction(app, summary)
     }
 

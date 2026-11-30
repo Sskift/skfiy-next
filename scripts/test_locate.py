@@ -82,6 +82,21 @@ def app_suite(s):
         s.check('unlocked: role filters by the accessibility role, with an element_index', not button['is_error'] and candidates(button['text']) == 1
                 and re.search(r'\[\d+\] Button "Apply"', button['text']), button['text'][:200])
 
+        def pixel_target():
+            s.call('get_app_state', app=app, screenshot=True)
+            located = s.call('locate', app=app, target={'name': 'Save', 'region': 'bottom-right'})
+            center = re.search(r'\bx=(\d+) y=(\d+)', located['text'])
+            assert center, located['text']
+            return {'name': 'Save', 'region': [int(center[1]) - 5, int(center[2]) - 5, 10, 10]}
+
+        target = pixel_target()
+        s.call('get_app_state', app=app, screenshot=False, ocr=False)
+        before = counters()
+        refused = s.call('click', app=app, target=target)
+        s.check('pixel region without a screenshot refuses input', refused['is_error']
+                and 'needs a current screenshot' in refused['text'] and counters() == before, refused['text'][:200])
+        press('fresh screenshot pixel region selects the intended Save', pixel_target(), 'save-bottom-right')
+
 
 def chrome_suite(s, restart):
     import compat_baseline as compat

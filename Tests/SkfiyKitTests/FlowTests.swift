@@ -65,6 +65,7 @@ struct FlowTests {
                                 created: Date(), updated: Date())
         for (index, status) in statuses.enumerated() {
             record.steps[index].status = status
+            record.steps[index].proofWasUnmet = status == .pending ? true : nil
             record.steps[index].proof = status == .todo ? nil : FlowProof(file: "/tmp/f\(index)")
         }
         return record
@@ -85,6 +86,83 @@ struct FlowTests {
         #expect(open.unconfirmed == ["process"] && same.steps[2].status == .pending && !open.needsReplan)
         #expect(open.next == "3. Process (check whether it happened first)")
         #expect(open.render(same, locked: false).contains("never repeat a submit"))
+    }
+
+    @MainActor
+    @Test func pendingNeedsNewEvidenceAndPersistsTheConfirmedFile() async throws {
+        let store = FlowStore(directory: temporary())
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let use = ComputerUse()
+        _ = try await use.flowStart(Arguments(["name": "export", "steps": ["Export"]]), store: store)
+        let file = store.directory.appendingPathComponent("report.txt")
+        try "old".write(to: file, atomically: true, encoding: .utf8)
+        let pending = Arguments(["name": "export", "step": "1", "status": "pending", "proof": ["file": file.path]])
+        await #expect(throws: ToolError.self) { try await use.flowRecord(pending, store: store) }
+        #expect(try store.load("export")?.steps.first?.status == .todo)
+        // A path that cannot be inspected is not a known missing file.
+        let unresolved = store.directory.appendingPathComponent("link-loop")
+        try FileManager.default.createSymbolicLink(at: unresolved, withDestinationURL: unresolved)
+        let unknown = Arguments(["name": "export", "step": "1", "status": "pending", "proof": ["file": unresolved.path]])
+        await #expect(throws: ToolError.self) { try await use.flowRecord(unknown, store: store) }
+        #expect(try store.load("export")?.steps.first?.status == .todo)
+
+        try FileManager.default.removeItem(at: file)
+        _ = try await use.flowRecord(pending, store: store)
+        await #expect(throws: ToolError.self) { try await use.flowRecord(pending, store: store) }
+        let name = Arguments(["name": "export"])
+        #expect(try await use.flowStatus(name, store: store).text.contains("\"unconfirmed\":[\"1\"]"))
+        try "new".write(to: file, atomically: true, encoding: .utf8)
+        #expect(try await use.flowStatus(name, store: store).text.contains("\"complete\":true"))
+        #expect(try store.load("export")?.steps.first?.proof?.sha256 == sha256Hex(of: file.path))
+        try "replacement".write(to: file, atomically: true, encoding: .utf8)
+        #expect(try await use.flowStatus(name, store: store).text.contains("\"broken\":[\"1\"]"))
+        try FileManager.default.removeItem(at: file)
+        _ = try await use.flowRecord(pending, store: store)
+        #expect(try store.load("export")?.steps.first?.status == .pending)
+    }
+
+    @MainActor
+    @Test func olderPendingRecordNeedsExplicitConfirmation() async throws {
+        let store = FlowStore(directory: temporary())
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let use = ComputerUse()
+        var old = flow([.pending, .todo, .todo])
+        let file = store.directory.appendingPathComponent("receipt.txt")
+        old.steps[0].proof = FlowProof(file: file.path)
+        old.steps[0].proofWasUnmet = nil
+        try store.save(old)
+        try "receipt".write(to: file, atomically: true, encoding: .utf8)
+        let report = try await use.flowStatus(Arguments(["name": old.name]), store: store)
+        #expect(report.text.contains("\"unconfirmed\":[\"download\"]"))
+        #expect(try store.load(old.name)?.steps[0].status == .pending)
+        _ = try await use.flowRecord(Arguments(["name": old.name, "step": "download", "status": "done", "proof": ["file": file.path]]), store: store)
+        #expect(try store.load(old.name)?.steps[0].status == .done)
+    }
+
+    @MainActor
+    @Test func competingWriterWaitsForTheLatestRecordAndLockWaitsCanCancel() async throws {
+        let store = FlowStore(directory: temporary())
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        var first = flow([.todo, .todo, .todo])
+        try store.save(first)
+        let lock = try await store.lock(first.name)
+        let name = first.name
+        // Simulate another client holding a record while checking its first step.
+        let use = ComputerUse()
+        let pending = Arguments(["name": name, "step": "open", "status": "pending",
+                                 "proof": ["file": store.directory.appendingPathComponent("future").path]])
+        let second = Task { try await use.flowRecord(pending, store: store) }
+        let cancelled = Task { try await store.lock(name) }
+        try await Task.sleep(nanoseconds: 75_000_000)
+        cancelled.cancel()
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        #expect(try store.load(name)?.steps[1].status == .todo)
+        first.steps[0].status = .done
+        try store.save(first)
+        try lock.close()
+        _ = try await second.value
+        let saved = try #require(try store.load(name))
+        #expect(saved.steps.map(\.status) == [.done, .pending, .todo])
     }
 
     @Test func aBrokenStepAsksForAReplan() {

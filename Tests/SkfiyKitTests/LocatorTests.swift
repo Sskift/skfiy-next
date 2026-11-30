@@ -195,6 +195,18 @@ struct LocatorTests {
         #expect(match.candidate.frame.minX == window.minX + 580)
     }
 
+    @Test @MainActor func pixelRegionNeedsTheScreenshotMappingToChooseBetweenNativeButtons() throws {
+        let buttons = [element("Apply", "AXButton", 10, 10, 30, 30), element("Apply", "AXButton", 110, 110, 30, 30)]
+        let items = buttons.map { ComputerUse.Located(candidate: $0, element: nil, pixel: nil) }
+        var view = ComputerUse.LocateView(window: "Editor", bounds: window, items: items, geometry: nil, recognized: false)
+        // With the window at (100, 100), the first button's screen point lies
+        // inside the second button's screenshot-pixel rectangle.
+        let target = try locator(["name": "Apply", "region": [110, 110, 30, 30]])
+        #expect(ComputerUse.match(target, in: view).matches.isEmpty)
+        view.geometry = CaptureGeometry(rect: window, pixelWidth: 700, pixelHeight: 520)
+        #expect(ComputerUse.match(target, in: view).chosen?.0.candidate == buttons[1])
+    }
+
     @Test func namedAreasExcludeThingsOutsideTheWindow() throws {
         let scrolledAway = [element("Save", "AXButton", 580, 900)]
         #expect(try locator(["name": "Save", "region": "bottom"]).matches(scrolledAway, bounds: window).isEmpty)

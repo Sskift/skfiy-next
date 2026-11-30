@@ -332,7 +332,7 @@ public enum ToolSchemas {
             properties: [
                 "app": app,
                 "path": ["type": "string", "description": "Absolute path to save to, with the extension the app uses (e.g. .rtf or .txt for TextEdit); ~ is expanded"],
-                "document": ["type": "string", "description": "Document name (window title) to save; defaults to the app's front document"],
+                "document": ["type": "string", "description": "Document name to save; defaults to the app's front document. The Save panel fallback requires a unique matching window title and a sheet attached to that window."],
                 "overwrite": ["type": "boolean", "description": "Replace an existing file at path (default false)"]
             ],
             required: ["app", "path"],
@@ -437,7 +437,7 @@ public enum ToolSchemas {
         ),
         tool(
             "flow_record",
-            "Record a step of a flow. done: only with a proof that holds now (checked before recording) — a file (its content is fingerprinted), an app's window or text, a tab's text, a finished download — so a later flow_status can check it again. pending: right before an action that must happen only once (submit, send, pay), with the proof that will show it happened; after a disconnect flow_status checks it instead of repeating the action. todo: undo a record.",
+            "Record a step of a flow. Use done with a proof that holds now, such as a file (its content is fingerprinted), an app's window or text, a tab's text, or a finished download. Use pending right before a one-time action (submit, send, pay). Its proof must be observable and currently unmet so flow_status can detect the new result after a disconnect. Use todo to undo a record.",
             properties: [
                 "name": ["type": "string", "description": "Flow name"],
                 "step": ["type": "string", "description": "Step id, number or title"],

@@ -295,7 +295,7 @@ extension Locator {
             if let role, candidate.roleKnown, Self.roleAliases[role]?.contains(candidate.role) != true { continue }
             switch area {
             case .named(let value)?: guard bounds.contains(center), Self.point(center, isIn: value, of: bounds) else { continue }
-            case .pixels(let rect)?: guard (pixelArea?(rect) ?? rect).contains(center) else { continue }
+            case .pixels(let rect)?: guard let pixelArea, pixelArea(rect).contains(center) else { continue }
             case nil: break
             }
             if let within {

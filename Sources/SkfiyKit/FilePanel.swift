@@ -17,8 +17,21 @@ struct FilePanel {
         for window in appWindows(app) {
             if let requestedWindow, windowID(of: window) != requestedWindow { continue }
             candidates.append(window)
-            candidates.append(contentsOf: window.elements("AXSheets") + window.elements(kAXChildrenAttribute).filter { $0.string(kAXRoleAttribute) == kAXSheetRole })
+            candidates.append(contentsOf: sheets(of: window))
         }
+        return identify(in: candidates)
+    }
+
+    /// An attached sheet proves which document owns the Save panel.
+    static func attached(to window: AXUIElement) -> FilePanel? {
+        identify(in: sheets(of: window))
+    }
+
+    private static func sheets(of window: AXUIElement) -> [AXUIElement] {
+        window.elements("AXSheets") + window.elements(kAXChildrenAttribute).filter { $0.string(kAXRoleAttribute) == kAXSheetRole }
+    }
+
+    private static func identify(in candidates: [AXUIElement]) -> FilePanel? {
         for candidate in candidates {
             let identifier = candidate.string("AXIdentifier") ?? ""
             if identifier == "save-panel" || identifier == "open-panel" {
@@ -38,7 +51,7 @@ struct FilePanel {
     }
 
     /// Chooses `url` in an Open panel, or saves to `url` in a Save panel.
-    func choose(_ url: URL, overwrite: Bool, in app: AXUIElement) async throws -> String {
+    func choose(_ url: URL, overwrite: Bool, currentPanel: () -> FilePanel?) async throws -> String {
         let target = url.standardizedFileURL
         let exists = FileManager.default.fileExists(atPath: target.path)
         if isSave {
@@ -87,13 +100,13 @@ struct FilePanel {
         // error for an action they did perform; the outcome is checked below.
         try throwIfRefused(guardedAXPerformAction(ok, kAXPressAction as CFString))
         await Input.pause(0.5)
-        if isSave, exists, let still = FilePanel.find(in: app) {
+        if isSave, exists, let still = currentPanel() {
             try await still.confirmReplace()
         }
-        for _ in 0..<20 where FilePanel.find(in: app) != nil {
+        for _ in 0..<20 where currentPanel() != nil {
             await Input.pause(0.15)
         }
-        if FilePanel.find(in: app) != nil {
+        if currentPanel() != nil {
             throw ToolError("Pressed \(quote(button, limit: 30)), but the panel is still open; call get_app_state to see why (a message in the panel, or a confirmation).")
         }
         if isSave {

@@ -1,7 +1,10 @@
 # Release notes
 
-## Unreleased
+## 0.10.6 — 2026-11-30
 
+- Browser extension 0.9.12 honors dialog answers on trusted clicks. Pressing Enter on a form button activates that button and preserves the submitter.
+- Native clicks using a numeric target region require a current screenshot mapping. When saving a named document through a Save panel, skfiy verifies that the sheet belongs to the matching window.
+- Concurrent clients preserve each other's flow checkpoints. A new pending step requires evidence that is currently unmet. Older pending steps without that baseline require explicit confirmation.
 - `SKFIY_APPROVE=all` (also accepted as `bypass`) now covers both MCP and `skfiy call`. In this mode skfiy preapproves tool actions and tells the agent to proceed within the user's request. A human-only `hand_over` immediately returns `manual_input_required` with the outstanding step.
 - Native actions verify text drawn inside the selected window, including windows that also expose accessibility controls. Verification reports an unknown effect if the state before input could not be observed.
 - Native and browser action schemas describe the type of each `expect` condition. A malformed condition identifies the offending field and prevents input even when another condition is valid.

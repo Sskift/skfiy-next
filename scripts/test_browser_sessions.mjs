@@ -14,15 +14,16 @@ function setup() {
   class Element {
     constructor(tag, label = '') {
       Object.assign(this, { nodeType: 1, tagName: tag, innerText: label, textContent: label, children: [], childNodes: [],
-        ownerDocument: document, parentElement: null, isConnected: true, scrollHeight: 100, clientHeight: 100, scrollTop: 0 });
+        attributes: new Map(), ownerDocument: document, parentElement: null, isConnected: true, scrollHeight: 100, clientHeight: 100, scrollTop: 0 });
     }
-    getAttribute() { return null; }
-    hasAttribute() { return false; }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    hasAttribute(name) { return this.attributes.has(name); }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
     getRootNode() { return document; }
     matches() { return false; }
     querySelector() { return null; }
     getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 20 }; }
-    removeAttribute() {}
+    removeAttribute(name) { this.attributes.delete(name); }
     scrollIntoView() {}
     closest() { return null; }
     dispatchEvent() { return true; }
@@ -30,7 +31,7 @@ function setup() {
     click() { clicks.push(this.innerText); }
   }
   const style = () => ({ visibility: 'visible', display: 'block', opacity: '1', overflowX: 'visible', overflowY: 'visible' });
-  const window = { getComputedStyle: style }; window.top = window; document.defaultView = window;
+  const window = { getComputedStyle: style, addEventListener(name, fn) { listeners[name] = fn; } }; window.top = window; document.defaultView = window;
   const body = new Element('BODY'); document.body = document.documentElement = document.scrollingElement = body;
   const approve = new Element('BUTTON', 'Approve'), remove = new Element('BUTTON', 'Delete');
   const setButtons = buttons => { body.children = body.childNodes = buttons; for (const el of buttons) el.parentElement = body; };
@@ -40,7 +41,7 @@ function setup() {
     preventDefault() { this.defaultPrevented = true; }
   }
   const page = vm.createContext({ document, window, location: { href: 'https://fixture.invalid/' }, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
-    innerWidth: 800, innerHeight: 600, getComputedStyle: style, PointerEvent: InputEvent, MouseEvent: InputEvent, HTMLElement: Element, crypto: { randomUUID },
+    innerWidth: 800, innerHeight: 600, getComputedStyle: style, PointerEvent: InputEvent, MouseEvent: InputEvent, KeyboardEvent: InputEvent, HTMLElement: Element, crypto: { randomUUID },
     MutationObserver: class { observe() {} takeRecords() { return []; } } });
   const nativePort = { onMessage: event(), onDisconnect: event(), postMessage: message => replies.push(message) };
   const tab = { id: 7, windowId: 1, status: 'complete', active: true, url: 'https://fixture.invalid/' };
@@ -56,7 +57,7 @@ function setup() {
     windows: { get: async () => ({ state: 'normal' }), getAll: async () => [] },
     debugger: { attach: async () => { if (captureGate) await captureGate.promise; }, detach: async () => {},
       sendCommand: async (_target, method, params) => { if (method.startsWith('Input.')) effects.push([method, params]); return {}; } },
-    scripting: { executeScript: async ({ func, args }) => {
+    scripting: { executeScript: async ({ func, args = [] }) => {
       if (func.name === 'pageSnapshot' && scriptGate) await scriptGate.promise;
       if (func.name === 'pageAction' && actGate) await actGate.promise;
       const result = vm.runInContext('(' + func.toString() + ')', page)(...args);
@@ -91,6 +92,97 @@ await test('indexed and coordinate clicks select an option on their first attemp
     await s.act(state, coordinates ? { index: null, x: 30, y: 10 } : {});
     assert.equal(selected, 1);
   }
+});
+await test('Enter activates form buttons once and preserves implicit submission from a field', async () => {
+  for (const [tag, type, cancelled] of [
+    ['BUTTON', 'button', false], ['BUTTON', 'submit', false], ['BUTTON', 'reset', false],
+    ['INPUT', 'button', false], ['INPUT', 'submit', false], ['INPUT', 'reset', false],
+    ['INPUT', 'image', false], ['INPUT', 'text', false], ['BUTTON', 'button', true]
+  ]) {
+    const s = setup(), button = s.approve;
+    Object.assign(button, { tagName: tag, type, form: { requestSubmit() { s.effects.push('submit'); } } });
+    button.dispatchEvent = event => !(cancelled && event.type === 'keydown');
+    const state = await s.state();
+    const receipt = await s.act(state, { action: 'key', key: 'Enter' });
+    assert.equal(receipt.action_status, 'sent');
+    assert.deepEqual(s.effects, type === 'text' ? ['submit'] : []);
+    assert.deepEqual(s.clicks, type === 'text' || cancelled ? [] : ['Approve']);
+  }
+});
+await test('trusted clicks use the requested one-shot confirm and prompt answers in owned tabs', async () => {
+  const s = setup(), answers = [], state = await s.state();
+  await s.context.markOwnTab(s.tab.id);
+  let onClick;
+  s.chrome.debugger.sendCommand = async (_target, method, params) => {
+    if (method !== 'Input.dispatchMouseEvent') return {};
+    if (params.type === 'mousePressed') s.listeners.pointerdown({ isTrusted: true });
+    if (params.type === 'mouseReleased') onClick();
+    return {};
+  };
+  onClick = () => answers.push(s.page.window.confirm('Continue?'));
+  await s.act(state, { trusted: true, dialog: 'dismiss' });
+  await s.act(state, { trusted: true });
+  onClick = () => answers.push(s.page.window.prompt('Name?', 'default'));
+  await s.act(state, { trusted: true, prompt_text: 'chosen' });
+  await s.act(state, { trusted: true, dialog: 'dismiss' });
+  onClick = () => {}; // The click schedules a prompt for later.
+  await s.act(state, { trusted: true, prompt_text: '' });
+  answers.push(s.page.window.prompt('Later?', 'default'), s.page.window.prompt('Again?', 'default'));
+  await s.act(state, { trusted: true, dialog: 'dismiss' }); // No dialog on this click.
+  onClick = () => answers.push(s.page.window.confirm('Next click?'));
+  await s.act(state, { trusted: true });
+  assert.deepEqual(answers, [false, true, 'chosen', null, '', 'default', true]);
+});
+await test('only the pressed frame receives a page-visible trusted dialog answer', async () => {
+  for (const indexed of [true, false]) {
+    const top = setup(), child = setup(), state = await top.state();
+    const recipient = indexed ? top : child, other = indexed ? child : top;
+    const text = 'answer for this frame';
+    const answerAttribute = 'data-skfiy-dialog-answer';
+    await top.context.markOwnTab(top.tab.id);
+    const executeTop = top.chrome.scripting.executeScript;
+    top.chrome.scripting.executeScript = async options => {
+      if (options.world === 'MAIN') assert.ok(!JSON.stringify(options.args || []).includes(text));
+      if (options.func.name === 'prepareTrustedDialog') {
+        assert.equal(options.world, 'ISOLATED');
+        if (indexed) assert.deepEqual(Array.from(options.target.frameIds), [0]);
+        else assert.equal(options.target.allFrames, true);
+      }
+      if (options.target.allFrames) await child.chrome.scripting.executeScript(options);
+      return executeTop(options);
+    };
+    top.page.document.elementFromPoint = () => top.approve;
+    top.chrome.debugger.sendCommand = async (_target, method, params) => {
+      if (method !== 'Input.dispatchMouseEvent') return {};
+      if (params.type === 'mousePressed') {
+        for (const frame of [top, child]) assert.equal(frame.page.document.documentElement.getAttribute(answerAttribute), null);
+        recipient.listeners.pointerdown({ isTrusted: true });
+      }
+      if (params.type === 'mouseReleased') {
+        assert.equal(other.page.document.documentElement.getAttribute(answerAttribute), null);
+        assert.equal(other.page.window.prompt('Unrelated frame', 'default'), 'default');
+        assert.equal(recipient.page.window.prompt('Clicked frame', 'default'), text);
+      }
+      return {};
+    };
+    await top.act(state, { trusted: true, prompt_text: text, ...(indexed ? {} : { index: null, x: 5, y: 5 }) });
+    if (indexed) assert.equal(child.listeners.pointerdown, undefined);
+    else assert.equal(top.page.__skfiyTrustedDialog.answer, null);
+  }
+});
+await test('cancelling before a trusted click sends no input and clears its pending answer', async () => {
+  const s = setup(), owner = s.control(), state = await s.state();
+  await s.context.markOwnTab(s.tab.id);
+  const execute = s.chrome.scripting.executeScript;
+  s.chrome.scripting.executeScript = async options => {
+    const result = await execute(options);
+    if (options.func.name === 'prepareTrustedDialog' && options.args?.[0]) owner.cancelled = true;
+    return result;
+  };
+  await assert.rejects(s.act(state, { trusted: true, dialog: 'dismiss' }, owner), /cancelled/);
+  assert.deepEqual(s.effects, []);
+  s.listeners.pointerdown({ isTrusted: true });
+  assert.equal(s.page.window.confirm('Later?'), true);
 });
 await test('cancelled pointer or mouse down preserves the popup focus', async () => {
   for (const cancelled of ['pointerdown', 'mousedown']) {

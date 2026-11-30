@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// What shows that a step of a flow happened, in a form that can be checked
@@ -63,25 +64,30 @@ struct FlowProof: Codable, Equatable {
     /// (sha256) when the proof did not, so a later change shows.
     func checkFile(recording: Bool) -> (FlowCheck, FlowProof) {
         guard let file else { return (.holds(""), self) }
-        var directory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: file, isDirectory: &directory), !directory.boolValue else {
-            return (.broken("the file \(file) is not there any more"), self)
+        var info = stat()
+        guard stat(file, &info) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR { return (.broken("the file \(file) is not there any more"), self) }
+            return (.unknown("the file \(file) could not be inspected"), self)
         }
+        guard info.st_mode & S_IFMT == S_IFREG else { return (.broken("\(file) is not a regular file"), self) }
         var enriched = self
-        let hash = sha256Hex(of: file)
-        if let sha256 {
-            guard hash == sha256 else { return (.broken("the file \(file) has different content than when it was recorded"), self) }
-        } else if recording {
+        if sha256 != nil || recording {
+            guard let hash = sha256Hex(of: file) else { return (.unknown("the file \(file) could not be read"), self) }
+            if let sha256, hash != sha256 { return (.broken("the file \(file) has different content than when it was recorded"), self) }
             enriched.sha256 = hash
         }
         if let wanted = contains {
-            let data = (try? FileHandle(forReadingFrom: URL(fileURLWithPath: file)).read(upToCount: 20_000_000)) ?? nil
-            guard String(decoding: data ?? Data(), as: UTF8.self).contains(wanted) else {
-                return (.broken("the file \(file) does not contain \(quote(wanted, limit: 40))"), self)
-            }
+            do {
+                let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: file))
+                defer { try? handle.close() }
+                let data = try handle.read(upToCount: 20_000_000) ?? Data()
+                if !String(decoding: data, as: UTF8.self).contains(wanted) {
+                    guard data.count >= info.st_size else { return (.unknown("only the first \(data.count) bytes of \(file) were checked"), self) }
+                    return (.broken("the file \(file) does not contain \(quote(wanted, limit: 40))"), self)
+                }
+            } catch { return (.unknown("the file \(file) could not be read"), self) }
         }
-        let size = (try? FileManager.default.attributesOfItem(atPath: file)[.size] as? NSNumber)?.int64Value ?? 0
-        return (.holds("\(file) (\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))\(enriched.sha256 != nil ? ", same content" : ""))"), enriched)
+        return (.holds("\(file) (\(ByteCountFormatter.string(fromByteCount: info.st_size, countStyle: .file))\(enriched.sha256 != nil ? ", same content" : ""))"), enriched)
     }
 
     var summary: String {
@@ -113,6 +119,9 @@ struct FlowRecord: Codable, Equatable {
         var title: String
         var status: Status = .todo
         var proof: FlowProof?
+        /// Only new pending records have an observed baseline. Older pending
+        /// records need an explicit confirmation before they can become done.
+        var proofWasUnmet: Bool?
         var note: String?
         var at: Date?
         /// What the step acted on, as it was then: app pid, window id.
@@ -175,6 +184,26 @@ struct FlowStore {
 
     private func url(_ name: String) -> URL {
         directory.appendingPathComponent(name.replacingOccurrences(of: " ", with: "_") + ".json")
+    }
+
+    /// Serialize the whole read/check/write operation for one flow across
+    /// MCP and CLI processes. The lock file must survive atomic JSON replacement.
+    func lock(_ name: String) async throws -> FileHandle {
+        let path = url(try Self.validName(name)).appendingPathExtension("lock").path
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        while true {
+            try Task.checkCancellation()
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return handle }
+            let error = errno
+            guard error == EWOULDBLOCK || error == EINTR else {
+                throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
+            }
+            // Another task can own this lock while awaiting UI evidence on the main actor.
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
     }
 
     func load(_ name: String) throws -> FlowRecord? {
@@ -242,13 +271,15 @@ struct FlowReport: Equatable {
                 report.unknown.append(step.id)
             case (.done, nil):
                 report.lines.append(Line(mark: "✓", text: "\(label): done (no proof recorded)"))
-            case (.pending, .holds(let detail)?):
+            case (.pending, .holds(let detail)?) where step.proofWasUnmet == true:
                 report.lines.append(Line(mark: "✓", text: "\(label): was pending (about to be done when recorded); it has taken effect — \(detail). Marked done; do not do it again."))
                 updated.steps[index].status = .done
+                updated.steps[index].proofWasUnmet = nil
                 updated.steps[index].note = [step.note, "confirmed by a status check"].compactMap { $0 }.joined(separator: "; ")
             case (.pending, let check):
                 let why: String
                 switch check {
+                case .holds?: why = "the effect is visible, but this older checkpoint did not record whether the proof already held; verify the action before recording it as done"
                 case .broken(let reason)?: why = reason
                 case .unknown(let reason)?: why = "cannot be checked now: " + reason
                 default: why = "nothing to check it by"
@@ -299,8 +330,8 @@ func sha256Hex(of path: String) -> String? {
     guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
     defer { try? handle.close() }
     var hasher = SHA256()
-    while let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-        hasher.update(data: chunk)
-    }
+    do {
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
+    } catch { return nil }
     return hasher.finalize().map { String(format: "%02x", $0) }.joined()
 }

@@ -589,7 +589,8 @@ async function act(params, control) {
 async function sendAction(params, control, execution) {
   const tab = await tabById(params.tab_id);
   const { frameId, local, topDocument } = locateIndex(tab.id, params.index, params);
-  if ((await ownTabs()).has(tab.id)) await hookDialogs(tab.id);
+  const owned = (await ownTabs()).has(tab.id);
+  if (owned) await hookDialogs(tab.id);
   if (params.trusted && (frameId !== 0 || (params.action === 'click' && local != null && !topDocument))) {
     throw new Error('trusted input only reaches the page itself, not elements inside a frame; use the default events');
   }
@@ -604,7 +605,7 @@ async function sendAction(params, control, execution) {
   if (params.action !== 'upload-chunk') await noteAct(tab);
   checkTarget();
   if (!params.trusted) execution.status = 'unknown';
-  const result = params.trusted ? await trustedAct(tab.id, inFrame, { check: checkTarget }, execution) : await run(tab.id, pageAction, [inFrame, KEY_ALIASES], frameId);
+  const result = params.trusted ? await trustedAct(tab.id, inFrame, { check: checkTarget }, execution, owned) : await run(tab.id, pageAction, [inFrame, KEY_ALIASES], frameId);
   if (result.refused) {
     execution.status = 'not_sent';
     throw new Error(result.refused);
@@ -754,7 +755,24 @@ async function cdpKey(send, combo) {
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key, windowsVirtualKeyCode: code, modifiers });
 }
 
-async function trustedAct(tabId, params, control, execution) {
+// A coordinate can land inside a child frame. Hold its pending answer only in
+// extension worlds until Chrome dispatches the real press to the receiving document.
+function prepareTrustedDialog(answer) {
+  let state = globalThis.__skfiyTrustedDialog;
+  if (!state) {
+    state = globalThis.__skfiyTrustedDialog = {};
+    window.addEventListener('pointerdown', event => {
+      if (!event.isTrusted) return;
+      const root = document.documentElement;
+      if (state.answer) root.setAttribute('data-skfiy-dialog-answer', JSON.stringify(state.answer));
+      else root.removeAttribute('data-skfiy-dialog-answer');
+      state.answer = null;
+    }, true);
+  }
+  state.answer = answer;
+}
+
+async function trustedAct(tabId, params, control, execution, owned) {
   const tab = await chrome.tabs.get(tabId);
   const window = await chrome.windows.get(tab.windowId);
   control.check();
@@ -773,12 +791,23 @@ async function trustedAct(tabId, params, control, execution) {
     await withDebugger(tabId, async (send) => {
       control.check();
       await run(tabId, pageAction, [{ ...params, action: 'validate' }]);
-      control.check();
-      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
-      await run(tabId, pageAction, [{ ...params, action: 'validate' }]);
-      control.check();
-      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 });
-      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 });
+      const answer = params.dialog != null || params.prompt_text != null
+        ? { accept: params.dialog !== 'dismiss', text: params.prompt_text ?? null } : null;
+      const target = params.index == null ? { tabId, allFrames: true } : { tabId, frameIds: [0] };
+      const prepare = value => chrome.scripting.executeScript({
+        target, world: 'ISOLATED', injectImmediately: true, func: prepareTrustedDialog, args: [value]
+      });
+      try {
+        if (owned) await prepare(answer);
+        control.check();
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
+        await run(tabId, pageAction, [{ ...params, action: 'validate' }]);
+        control.check();
+        await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 });
+        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 });
+      } finally {
+        if (owned && answer) await prepare(null).catch(() => {});
+      }
     });
     return { message: `Clicked ${params.index == null ? `at (${Math.round(point.x)}, ${Math.round(point.y)})` : `[${params.index}]`} with real input events` };
   }
@@ -1275,9 +1304,11 @@ function pageAction(params, keyAliases = {}) {
   } catch (error) {
     return refused(error.message || String(error));
   }
-  if (action === 'click' && params.dialog) {
-    document.documentElement.setAttribute('data-skfiy-dialog-answer',
-      JSON.stringify({ accept: params.dialog !== 'dismiss', text: params.prompt_text }));
+  if (action === 'click') {
+    const root = (picked || hit)?.ownerDocument.documentElement;
+    if (root && (params.dialog != null || params.prompt_text != null)) {
+      root.setAttribute('data-skfiy-dialog-answer', JSON.stringify({ accept: params.dialog !== 'dismiss', text: params.prompt_text }));
+    } else root?.removeAttribute('data-skfiy-dialog-answer');
   }
   const setNativeValue = (el, value) => {
     const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -1499,8 +1530,9 @@ function pageAction(params, keyAliases = {}) {
       if (proceed && !init.metaKey && !init.ctrlKey) {
         if (keyName === 'Enter') {
           if (target.tagName === 'TEXTAREA' || target.isContentEditable) insertText(target, '\n');
+          else if (['A', 'BUTTON'].includes(target.tagName) ||
+                   (target.tagName === 'INPUT' && ['button', 'submit', 'reset', 'image'].includes(target.type))) target.click();
           else if (target.form) target.form.requestSubmit();
-          else if (typeof target.click === 'function' && ['A', 'BUTTON'].includes(target.tagName)) target.click();
         } else if (keyName === 'Backspace' && editable(target)) {
           document.execCommand('delete');
         } else if (keyName === 'Delete' && editable(target)) {

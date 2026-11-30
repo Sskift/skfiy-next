@@ -129,7 +129,7 @@ extension ComputerUse {
         }
         guard let bounds = window.frame else { throw ToolError("The window has no frame on screen.") }
         let title = window.string(kAXTitleAttribute) ?? ""
-        let unmoved = session?.windowFrame.map { abs($0.minX - bounds.minX) < 1 && abs($0.minY - bounds.minY) < 1 && abs($0.width - bounds.width) < 1 && abs($0.height - bounds.height) < 1 } ?? true
+        let unmoved = session?.windowFrame.map { abs($0.minX - bounds.minX) < 1 && abs($0.minY - bounds.minY) < 1 && abs($0.width - bounds.width) < 1 && abs($0.height - bounds.height) < 1 } ?? false
         let geometry = unmoved ? session?.geometry : nil
         let pixel = { (frame: CGRect) -> CGPoint? in
             guard let geometry else { return nil }
@@ -223,6 +223,9 @@ extension ComputerUse {
     }
 
     func describeOutcome(_ outcome: LocateOutcome, locator: Locator, pid: pid_t, acting: Bool) -> String {
+        if case .pixels? = locator.area, outcome.view.geometry == nil {
+            return "A pixel region needs a current screenshot of window \(outcome.view.window). Call get_app_state with screenshot: true and use the region from that image."
+        }
         let index = { (item: Located) in item.element.map { self.sessionIndex(for: $0, pid: pid) } }
         let source = !outcome.view.items.contains { $0.element != nil } ? "text recognized in a screenshot taken just now"
             : outcome.view.recognized ? "accessibility and text recognized in the screenshot" : "accessibility"

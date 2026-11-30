@@ -63,6 +63,20 @@ def main():
             assert probe('front')['frontPID'] != pid, 'saving activated the fixture'
             assert not client.asked, 'background navigation requested foreground approval'
             print('PASS saved to the exact directory without foreground input', flush=True)
+
+            # The open Save sheet belongs to "skfiy fixture", while the same
+            # process also has a window titled "skfiy opaque".
+            open_panel(r'Button "Save as')
+            wrong = second / 'other document.txt'
+            wrong.write_text('original')
+            refused = client.call('save_document', app=app, document='skfiy opaque',
+                                  path=str(wrong), overwrite=True, allow_error=True)
+            assert refused['is_error'] and wrong.read_text() == 'original', refused['text']
+            correct = second / 'named document.txt'
+            client.call('save_document', app=app, document='skfiy fixture', path=str(correct))
+            assert correct.read_text().strip() == 'saved by the fixture'
+            print('PASS named save leaves a sibling document untouched and uses its own sheet', flush=True)
+
             absent = client.call('file_dialog', app=app, path=str(files[0]), allow_error=True)
             assert absent['is_error'] and 'not showing an Open or Save panel' in absent['text'], absent['text']
             print('PASS missing panel remains a refusal', flush=True)

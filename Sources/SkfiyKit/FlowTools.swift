@@ -5,9 +5,10 @@ import Foundation
 /// with proof that holds when recorded, and every status check looks at
 /// the present again instead of trusting the record.
 extension ComputerUse {
-    func flowStart(_ args: Arguments) async throws -> ToolResult {
-        let store = FlowStore.standard
+    func flowStart(_ args: Arguments, store: FlowStore = .standard) async throws -> ToolResult {
         let name = try FlowStore.validName(try args.requiredString("name"))
+        let lock = try await store.lock(name)
+        defer { try? lock.close() }
         if let existing = try store.load(name), args.bool("restart") != true {
             let status = try await flowStatusText(existing, store: store)
             return ToolResult(text: "Flow \(quote(name, limit: 60)) exists already (started \(ISO8601DateFormatter().string(from: existing.created))); resuming it, nothing was reset (pass restart: true to start over).\n" + status)
@@ -20,9 +21,10 @@ extension ComputerUse {
             + ["Record each step with flow_record: done (with a proof that can be checked later) once verified, or pending right before an action that must not happen twice. After a reconnect or when the user took over, call flow_status first."]).joined(separator: "\n"))
     }
 
-    func flowRecord(_ args: Arguments) async throws -> ToolResult {
-        let store = FlowStore.standard
+    func flowRecord(_ args: Arguments, store: FlowStore = .standard) async throws -> ToolResult {
         let name = try FlowStore.validName(try args.requiredString("name"))
+        let lock = try await store.lock(name)
+        defer { try? lock.close() }
         guard var record = try store.load(name) else { throw ToolError("No flow \(quote(name, limit: 60)). Start it with flow_start.") }
         let query = try args.requiredString("step")
         guard let index = record.index(of: query) else {
@@ -38,18 +40,31 @@ extension ComputerUse {
             step.status = .todo
             step.proof = nil
             step.identity = [:]
+            step.proofWasUnmet = nil
         case .done, .pending:
             let proof = try FlowProof(args.values["proof"])
-            let (check, enriched, identity) = await checkProof(proof, identity: [:], recording: true)
-            if status == .done {
-                switch check {
-                case .holds: break
-                case .broken(let reason):
-                    throw ToolError("Not recorded as done: the proof does not hold now — \(reason). Record it when it does (or as pending if the action was sent but its effect is not visible yet).")
-                case .unknown(let reason):
-                    throw ToolError("Not recorded as done: the proof cannot be checked now — \(reason).")
+            if status == .pending, step.status == .pending {
+                throw ToolError("This step is already pending. Check flow_status and inspect the effect before taking further action.")
+            }
+            if status == .pending, step.status == .done {
+                guard let previous = step.proof,
+                      case .broken = await checkProof(previous, identity: step.identity, recording: false).0 else {
+                    throw ToolError("This step is already done. Check its recorded result with flow_status before starting it again.")
                 }
             }
+            let (check, enriched, identity) = await checkProof(proof, identity: [:], recording: status == .done)
+            try Task.checkCancellation()
+            switch (status, check) {
+            case (.pending, .holds):
+                throw ToolError("Not recorded as pending: this proof already holds before the action. Choose evidence specific to the new result.")
+            case (.done, .broken(let reason)):
+                throw ToolError("Not recorded as done: the proof does not hold now — \(reason). Record it once verified.")
+            case (_, .unknown(let reason)):
+                throw ToolError("Not recorded as \(status.rawValue): the proof cannot be checked now — \(reason).")
+            default:
+                break
+            }
+            step.proofWasUnmet = status == .pending ? true : nil
             step.status = status
             step.proof = status == .done ? enriched : proof
             step.identity = identity
@@ -71,23 +86,32 @@ extension ComputerUse {
         }
     }
 
-    func flowStatus(_ args: Arguments) async throws -> ToolResult {
-        let store = FlowStore.standard
+    func flowStatus(_ args: Arguments, store: FlowStore = .standard) async throws -> ToolResult {
         guard let name = nonEmpty(args.string("name")?.trimmingCharacters(in: .whitespaces)) else {
             let names = store.names()
             return ToolResult(text: names.isEmpty ? "No flows yet. Start one with flow_start." : "Flows: " + names.map { quote($0, limit: 60) }.joined(separator: ", ") + ". Pass name to check one.")
         }
-        guard let record = try store.load(try FlowStore.validName(name)) else { throw ToolError("No flow \(quote(name, limit: 60)). Start it with flow_start.") }
+        let lock = try await store.lock(name)
+        defer { try? lock.close() }
+        guard let record = try store.load(name) else { throw ToolError("No flow \(quote(name, limit: 60)). Start it with flow_start.") }
         return ToolResult(text: try await flowStatusText(record, store: store))
     }
 
     private func flowStatusText(_ record: FlowRecord, store: FlowStore) async throws -> String {
+        var checked = record
         var checks: [Int: FlowCheck] = [:]
         for (index, step) in record.steps.enumerated() where step.status != .todo {
             guard let proof = step.proof else { continue }
-            checks[index] = await checkProof(proof, identity: step.identity, recording: false).0
+            let confirming = step.status == .pending && step.proofWasUnmet == true
+            let (check, enriched, identity) = await checkProof(proof, identity: step.identity, recording: confirming)
+            try Task.checkCancellation()
+            checks[index] = check
+            if confirming, case .holds = check {
+                checked.steps[index].proof = enriched
+                checked.steps[index].identity = identity
+            }
         }
-        let (report, evaluated) = FlowReport.evaluate(record, checks: checks)
+        let (report, evaluated) = FlowReport.evaluate(checked, checks: checks)
         var updated = evaluated
         if updated != record {
             updated.updated = Date()
@@ -119,16 +143,26 @@ extension ComputerUse {
             if let browser = proof.browser { arguments["browser"] = browser }
             let result = await perform("browser_downloads", arguments)
             if result.isError {
-                if result.text.contains("No browser is connected") { unknown = "the browser is not connected" } else {
-                    return (.broken("download \(id): " + firstLine(result.text)), proof, identity)
+                let reason = firstLine(result.text)
+                if reason.hasPrefix("Download \(id) did not finish:") || reason.contains("no download \(id);")
+                    || reason.contains("download \(id) was not started by skfiy") {
+                    return (.broken("download \(id): " + reason), proof, identity)
                 }
+                unknown = reason
             } else {
                 details.append("download \(id) finished")
             }
         }
 
         if let app = proof.app {
-            guard case .running(let running)? = try? directory.resolve(app), !running.isTerminated else {
+            let resolved: AppDirectory.Resolution
+            do { resolved = try directory.resolve(app) }
+            catch {
+                let reason = String(describing: error)
+                if reason.hasPrefix("No app ") { return (.broken(reason), proof, identity) }
+                return (.unknown(reason), proof, identity)
+            }
+            guard case .running(let running) = resolved, !running.isTerminated else {
                 return (.broken("\(app) is not running"), proof, identity)
             }
             let pid = String(running.processIdentifier)
@@ -137,7 +171,9 @@ extension ComputerUse {
             }
             noted["pid"] = pid
             if let window = proof.window {
-                let rows = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+                guard let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+                    return (.unknown("the window list could not be read"), proof, identity)
+                }
                 let shown = rows.filter { row in
                     (row[kCGWindowOwnerPID as String] as? Int) == Int(running.processIdentifier)
                         && (row[kCGWindowLayer as String] as? Int) == 0 && (row[kCGWindowIsOnscreen as String] as? Bool) == true
@@ -179,12 +215,13 @@ extension ComputerUse {
             if let browser = proof.browser { arguments["browser"] = browser }
             let result = await perform("browser_wait", arguments)
             if result.isError {
-                if result.text.contains("No browser is connected") {
-                    unknown = "the browser is not connected"
-                } else if let text = proof.text, result.text.contains("did not appear") {
+                let reason = firstLine(result.text)
+                if let text = proof.text, reason.contains("did not appear within") {
                     return (.broken("tab \(tab) does not show \(quote(text, limit: 60)) now"), proof, identity)
+                } else if reason.contains("no tab \(tab);") || reason.hasPrefix("No connected browser has tab \(tab).") {
+                    return (.broken("tab \(tab): " + reason), proof, identity)
                 } else {
-                    return (.broken("tab \(tab): " + firstLine(result.text)), proof, identity)
+                    unknown = reason
                 }
             } else {
                 details.append(proof.text.map { "tab \(tab) shows \(quote($0, limit: 60))" } ?? "tab \(tab) is open")
